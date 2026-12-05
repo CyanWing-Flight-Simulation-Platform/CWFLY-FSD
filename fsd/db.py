@@ -610,3 +610,46 @@ def cleanup_tracks(days=30):
     except Exception as e:
         logger.warning(f"cleanup_tracks failed: {e}")
         return 0
+
+
+def verify_fsd_token(cid, challenge, response):
+    """M1：验证平台签发的短期 FSD Token（挑战应答）。
+
+    平台把 sha256(token) 写入 FsdToken.tokenHash；客户端用 token 作为口令，
+    计算 HMAC(challenge, sha256(token))。这里直接查同一张表比对，token 本身
+    不经过 FSD 网络，避免被链路嗅探复用。
+    返回 level（int）表示成功；None 表示无效/过期/已用/数据库不可用。
+    """
+    import hashlib as _hashlib
+    import hmac as _hmac
+    if not cid or not challenge or not response:
+        return None
+    if len(response) < 16 or len(response) > 128:
+        return None
+    try:
+        conn = _conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT `tokenHash`, `level` FROM `FsdToken` "
+                "WHERE `cid`=%s AND `expiresAt` > NOW(3) "
+                "ORDER BY `createdAt` DESC LIMIT 5",
+                (str(cid)[:16],),
+            )
+            rows = cur.fetchall()
+        for token_hash, level in rows:
+            try:
+                stored = bytes.fromhex(str(token_hash))
+            except ValueError:
+                continue
+            expected = _hmac.new(
+                challenge.encode("utf-8"), stored, _hashlib.sha256
+            ).hexdigest()
+            if _hmac.compare_digest(expected, response):
+                # 不在每次连接后作废：断线重连（同一 token 的 TTL 内）不能把用户挡在门外。
+                # 防重放由「每连接随机 $CH 挑战 + 5 分钟 TTL」保证，而不是靠一次性消耗。
+                return int(level or 1)
+        _release(conn)
+        return None
+    except Exception as e:
+        logger.warning("FsdToken verify failed: %s", e)
+        return None

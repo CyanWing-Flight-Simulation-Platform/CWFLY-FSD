@@ -23,6 +23,16 @@ logger = logging.getLogger("fsd.client")
 _sanitize_field = sanitize_field
 _sanitize_realname = sanitize_realname
 
+def decode_incoming(data: bytes) -> str:
+    """M1：兼容 GB18030（新版 CW-link）与 UTF-8（历史客户端）。"""
+    for enc in ("utf-8", "gb18030"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
 # 缺省认证前超时（protocol.PREAUTH_TIMEOUT 可由环境变量/配置覆盖）
 _DEFAULT_PREAUTH_TIMEOUT = PREAUTH_TIMEOUT
 
@@ -384,7 +394,7 @@ class ClientHandler:
                 if not data:
                     close_reason = "peer_closed"   # 对端 FIN：客户端主动断开或网络掉线
                     break
-                self._buffer += data.decode("utf-8", errors="replace")
+                self._buffer += decode_incoming(data)
                 # 安全(2026-10-25 审计 P1-2): 缓冲区上限, 无行尾的慢速攻击直接断开
                 if len(self._buffer) > 65536 and "\r\n" not in self._buffer:
                     logger.warning("Buffer overflow (no line ending): %s peer=%s" % (self.callsign or chr(63), self.peer))
@@ -683,6 +693,18 @@ class ClientHandler:
                 None, check_login, self.server.certs, cid, hmac_response)
 
         if not ok:
+            # M1：证书校验失败后，尝试平台签发的短期 FSD Token（同一 $SA 应答，token 不上网）
+            tok_lvl = await asyncio.to_thread(
+                db.verify_fsd_token, cid, self.challenge, hmac_response)
+            if tok_lvl is not None:
+                # Token 路径同样要尊重证书 suspended 标记（零信任，不单靠平台签发）
+                _cert = self.server.certs.get(cid)
+                if _cert is not None and getattr(_cert, "suspended", False):
+                    tok_lvl = None
+                else:
+                    ok, max_lvl = True, tok_lvl
+                    logger.info("Secure auth via FSD Token: cid=%s level=%s", cid, tok_lvl)
+        if not ok:
             # 账号密码不匹配: 发送错误后断开连接(踢掉)
             if max_lvl == 0:
                 logger.warning(f"用户{cid}登录失败,原因: 账号不存在或已停用")
@@ -833,6 +855,14 @@ class ClientHandler:
             return
         # 安全(2026-11-07 审计 P1-9)：认证报文限速，防在线爆破
         if not self._take("auth"):
+            await self._kick(ERR_CIDINVALID)
+            return
+
+        # M1：机组强制 $SA，禁止明文密码。运维可显式设置
+        # [security] require_challenge_pilot=0 作为旧客户端兼容窗口。
+        require = str(self.server.config.get("security", "require_challenge_pilot", "1")).strip().lower()
+        if require not in ("0", "false", "no", "off"):
+            logger.warning("Legacy #AP rejected (require_challenge_pilot=1): cid=%s", str(parts[2])[:16])
             await self._kick(ERR_CIDINVALID)
             return
 
@@ -1350,6 +1380,13 @@ class ClientHandler:
         # 安全(2026-11-20): 拒绝非法目标呼号，避免注入到后续 $CR/转发逻辑
         if not to_cs or (not to_cs.startswith("@") and not is_valid_callsign(to_cs)):
             logger.warning("CQ rejected: invalid target %r from %s", to_cs, self.callsign)
+            return
+
+        if msg_type == "CAPS":
+            # M1：能力协商（VERSION/ATCINFO/MODELDESC/FASTPOS/ACCONFIG）
+            await self.send(
+                f"$CR{to_cs}:{self.callsign}:CAPS:"
+                f"VERSION=1:ATCINFO=1:MODELDESC=1:FASTPOS=1:ACCONFIG=1\r\n")
             return
 
         if msg_type == "RN" and len(parts) >= 4:
