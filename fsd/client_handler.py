@@ -1389,6 +1389,33 @@ class ClientHandler:
                 f"VERSION=1:ATCINFO=1:MODELDESC=1:FASTPOS=1:ACCONFIG=1\r\n")
             return
 
+        if msg_type == "ATC" and len(parts) >= 4:
+            target_cs = parts[3].strip()
+            target = self.server.get_client(target_cs)
+            state = "ONLINE" if target and getattr(target, "client", None) else "OFFLINE"
+            await self.send(
+                f"$CR{to_cs}:{self.callsign}:ATC:{target_cs}:{state}\r\n")
+            return
+
+        if msg_type == "IP":
+            peer = ""
+            try:
+                peer = str(self.peer[0]) if isinstance(self.peer, tuple) and self.peer else ""
+            except Exception:
+                peer = ""
+            await self.send(f"$CR{to_cs}:{self.callsign}:IP:{peer}\r\n")
+            return
+
+        if msg_type == "ATIS" and len(parts) >= 4:
+            target_cs = parts[3].strip()
+            target = self.server.get_client(target_cs)
+            text = ""
+            if target and getattr(target, "client", None):
+                text = (getattr(target.client, "atis", "") or "").replace("\n", "^").replace("\r", "")
+            await self.send(
+                f"$CR{to_cs}:{self.callsign}:ATIS:T:{text}\r\n")
+            return
+
         if msg_type == "RN" and len(parts) >= 4:
             # Real name request
             target = self.server.get_client(to_cs)

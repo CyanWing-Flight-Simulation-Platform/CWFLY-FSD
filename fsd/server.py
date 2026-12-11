@@ -328,7 +328,7 @@ class FSDServer:
             return
         self._cert_reload_running = True
         self._cert_reload_task = asyncio.create_task(self._cert_reload_loop())
-        logger.info("Certificate hot-reload started (interval=60s)")
+        logger.info("Certificate hot-reload started (interval=5s)")
 
     async def _cert_reload_loop(self):
         """Certificate hot-reload loop. 每 60 秒从 MySQL 重载一次证书。
@@ -339,7 +339,7 @@ class FSDServer:
         timeout（见 certificate.py CertificateStore.reload_from_db）。
         """
         while self.running and self._cert_reload_running:
-            await asyncio.sleep(60)
+            await asyncio.sleep(5)
             try:
                 loop = asyncio.get_running_loop()
                 count = await loop.run_in_executor(
