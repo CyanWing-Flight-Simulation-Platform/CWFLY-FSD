@@ -9,8 +9,8 @@
    - `feat/简短描述`（新功能）
    - `fix/简短描述`（缺陷）
    - `docs/简短描述`（文档）
-3. **小步提交**：一次提交只做一件事，提交信息用中文或英文均可，建议遵循
-   `type(scope): 摘要`（如 `fix(fsd): 修复 ATIS 分段覆盖`）。
+3. **小步提交**：一次提交只做一件事，提交信息**必须使用英文**，遵循
+   `type(scope): summary`（如 `fix(fsd): fix ATIS segment overwrite`）。
 4. **自测**：
    - 前端：`npm run build`、`npm run lint`、`npm run test`（如有）
    - 后端：`npm test`（如有）或至少保证启动无异常
