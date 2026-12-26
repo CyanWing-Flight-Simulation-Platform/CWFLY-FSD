@@ -9,6 +9,7 @@
 """
 
 import logging
+import re
 import threading
 
 logger = logging.getLogger("fsd.db")
@@ -95,24 +96,187 @@ def _release(conn):
     return
 
 
-def write_online(user_id, callsign, ip):
+# ==================== FlightLog 会话字段（sessionId / role / seat） ====================
+#
+# 产品增强 C（R0）：每条客户端连接在 FlightLog 上记录稳定 sessionId、role、seat。
+# - sessionId: FSD 连接级 UUID（由 client_handler 生成），与 FlightTrack.sessionId 无关
+#   （后者存 FlightLog 行 id，沿用旧语义，本次未改动）。
+# - role: 'pilot' | 'controller'，未知为空串。
+# - seat: 管制席位，从 ATC 呼号后缀提取（ZBAA_TWR → TWR，ZBAA_CT → CTR）；无则空串。
+#
+# 列定义（需由后端 ensure schema 先行补齐；FSD 启动时不自动 ALTER）：
+#   sessionId VARCHAR(64) NOT NULL DEFAULT ''
+#   role      VARCHAR(16) NOT NULL DEFAULT ''
+#   seat      VARCHAR(16) NOT NULL DEFAULT ''
+
+_SESSION_ID_MAX = 64
+_ROLE_MAX = 16
+_SEAT_MAX = 16
+
+FLIGHTLOG_SESSION_COLUMNS = (
+    ("sessionId", f"VARCHAR({_SESSION_ID_MAX}) NOT NULL DEFAULT ''"),
+    ("role", f"VARCHAR({_ROLE_MAX}) NOT NULL DEFAULT ''"),
+    ("seat", f"VARCHAR({_SEAT_MAX}) NOT NULL DEFAULT ''"),
+)
+
+# 新列可用性探测缓存：True=尝试新 INSERT；遇 MySQL 1054 置 False 并只告警一次，
+# 之后直接走旧 INSERT（只写原列），直到进程重启或调用 reset_session_column_state()。
+_SESSION_COLUMNS_OK = True
+
+_SEAT_ALIASES = {
+    "CT": "CTR",
+    "CTR": "CTR",
+    "APP": "APP",
+    "APR": "APP",
+    "TWR": "TWR",
+    "GND": "GND",
+    "DEL": "DEL",
+    "DEP": "DEP",
+    "FSS": "FSS",
+}
+
+_INSERT_ONLINE_SQL = (
+    "INSERT INTO `FlightLog` (userId, callsign, createdIp, createdAt, sessionId, role, seat) "
+    "VALUES (%s, %s, %s, NOW(), %s, %s, %s)"
+)
+_INSERT_ONLINE_LEGACY_SQL = (
+    "INSERT INTO `FlightLog` (userId, callsign, createdIp, createdAt) "
+    "VALUES (%s, %s, %s, NOW())"
+)
+
+
+def normalize_role(role) -> str:
+    """归一 FlightLog.role：只接受 'pilot' / 'controller'，其余返回空串。"""
+    r = str(role or "").strip().lower()
+    return r if r in ("pilot", "controller") else ""
+
+
+def extract_seat(callsign, role: str = "controller") -> str:
+    """从 ATC 呼号后缀提取席位（纯函数）。
+
+    ZBAA_TWR → 'TWR'；ZBAA_CT → 'CTR'；ZBAA_APP → 'APP'；
+    支持带编号后缀（ZBAA_TWR1 / ZBAA_TWR_1 → 'TWR'）。
+    非管制（role != 'controller'）、无下划线后缀或后缀为空 → ''。
+    未知后缀保留（大写字母数字，≤16 字符），没有后缀时绝不猜测。
+    """
+    if normalize_role(role) != "controller":
+        return ""
+    cs = str(callsign or "").strip().upper()
+    if "_" not in cs:
+        return ""
+    parts = cs.split("_")
+    suffix = parts[-1]
+    if suffix.isdigit():
+        # ZBAA_TWR_1 → 取前一段 TWR；ZBAA_1 这种没有席位段 → 空串
+        if len(parts) < 3:
+            return ""
+        suffix = parts[-2]
+    m = re.match(r"^([A-Z]+)[0-9]*$", suffix)
+    base = m.group(1) if m else re.sub(r"[^A-Z0-9]", "", suffix)
+    if not base:
+        return ""
+    return _SEAT_ALIASES.get(base, base)[:_SEAT_MAX]
+
+
+def _is_unknown_column_error(exc) -> bool:
+    """判断是否 MySQL 1054 Unknown column（FlightLog 新列尚未迁移）。"""
+    args = getattr(exc, "args", ()) or ()
+    if args and str(args[0]) == "1054":
+        return True
+    text = str(exc).lower()
+    return "unknown column" in text or ("1054" in text and "column" in text)
+
+
+def reset_session_column_state():
+    """重置 FlightLog 新列探测缓存（测试用；同进程补列后重试也可调用）。"""
+    global _SESSION_COLUMNS_OK
+    _SESSION_COLUMNS_OK = True
+
+
+def ensure_flightlog_session_columns() -> bool:
+    """幂等补齐 FlightLog.sessionId/role/seat 三列（FSD 启动时不自动调用）。
+
+    逐列查询 information_schema，缺哪列 ALTER 哪列；已存在则跳过，可重复执行。
+    发布顺序：先加列（后端 ensure schema 或本函数），再发布/重启 FSD。
+    成功返回 True；DB 不可用/表不存在等失败返回 False（只告警，不影响 FSD 运行）。
+    """
+    global _SESSION_COLUMNS_OK
+    try:
+        conn = _conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'FlightLog'"
+                )
+                rows = cur.fetchall() or []
+                existing = {str(r[0]).lower() for r in rows if r and r[0] is not None}
+                for name, ddl in FLIGHTLOG_SESSION_COLUMNS:
+                    if name.lower() in existing:
+                        continue
+                    cur.execute(f"ALTER TABLE `FlightLog` ADD COLUMN `{name}` {ddl}")
+                    logger.info("FlightLog migration: added column %s", name)
+            conn.commit()
+        finally:
+            _release(conn)
+        _SESSION_COLUMNS_OK = True
+        return True
+    except Exception as e:
+        logger.warning(f"ensure FlightLog session columns failed: {e}")
+        return False
+
+
+def write_online(user_id, callsign, ip, session_id="", role="", seat=""):
     """机组/管制上线: 写一行 FlightLog, 返回新行 id(用于下线更新 offlineAt)。
 
     user_id: 平台用户ID(字符串, 按列长截断)
     callsign: 呼号(≤7)
     ip: 客户端 IP(≤16)
+    session_id: 本连接的 FlightLog 会话 id（≤64；旧调用方不传则写空串）
+    role: 'pilot' | 'controller'（其他值归一为空串）
+    seat: 管制席位（≤16；ZBAA_TWR → TWR，机组/无后缀为空串）
+
+    向后兼容：旧调用 write_online(uid, callsign, ip) 仍可用。若 FlightLog 尚无
+    sessionId/role/seat 列（MySQL 1054 Unknown column），自动回退旧 INSERT
+    （只写原列）并只告警一次——FSD 不会因后端尚未加列而崩溃。
+    三个新列任一缺失都会整体回退旧 INSERT（不写半套会话字段）。
     """
+    global _SESSION_COLUMNS_OK
     if not callsign:
         return None
+    params = (
+        str(user_id or "")[:4],
+        str(callsign)[:7],
+        str(ip or "")[:16],
+        str(session_id or "")[:_SESSION_ID_MAX],
+        normalize_role(role),
+        str(seat or "").strip().upper()[:_SEAT_MAX],
+    )
     try:
         conn = _conn()
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO `FlightLog` (userId, callsign, createdIp, createdAt) "
-                "VALUES (%s, %s, %s, NOW())",
-                (str(user_id or "")[:4], str(callsign)[:7], str(ip or "")[:16]),
-            )
-            row_id = cur.lastrowid
+        if _SESSION_COLUMNS_OK:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(_INSERT_ONLINE_SQL, params)
+                    row_id = cur.lastrowid
+            except Exception as e:
+                if not _is_unknown_column_error(e):
+                    raise
+                _SESSION_COLUMNS_OK = False
+                logger.warning(
+                    "FlightLog session columns (sessionId/role/seat) missing "
+                    "(MySQL 1054); falling back to legacy INSERT: %s", e)
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                with conn.cursor() as cur:
+                    cur.execute(_INSERT_ONLINE_LEGACY_SQL, params[:3])
+                    row_id = cur.lastrowid
+        else:
+            with conn.cursor() as cur:
+                cur.execute(_INSERT_ONLINE_LEGACY_SQL, params[:3])
+                row_id = cur.lastrowid
         conn.commit()
         _release(conn)
         return row_id

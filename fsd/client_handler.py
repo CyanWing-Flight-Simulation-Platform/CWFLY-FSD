@@ -7,6 +7,7 @@ import asyncio
 import logging
 import re
 import time
+import uuid
 from typing import Optional
 
 from fsd.protocol import *
@@ -31,6 +32,20 @@ def decode_incoming(data: bytes) -> str:
         except UnicodeDecodeError:
             continue
     return data.decode("utf-8", errors="replace")
+
+
+def new_session_id() -> str:
+    """生成一条客户端连接的 FlightLog session id（UUID，带 fsd- 前缀）。"""
+    return "fsd-" + uuid.uuid4().hex
+
+
+def flightlog_role(client_type) -> str:
+    """协议 client_type → FlightLog.role（'pilot' | 'controller'；未知为空串）。"""
+    if client_type == CLIENT_ATC:
+        return "controller"
+    if client_type == CLIENT_PILOT:
+        return "pilot"
+    return ""
 
 
 # 缺省认证前超时（protocol.PREAUTH_TIMEOUT 可由环境变量/配置覆盖）
@@ -122,7 +137,7 @@ class Client:
 
     def __init__(self, cid: str, callsign: str, client_type: int,
                  rating: int, realname: str, protocol_ver: str,
-                 simtype: int = 0):
+                 simtype: int = 0, session_id: str = ""):
         self.cid = cid
         self.callsign = callsign
         self.type = client_type  # CLIENT_PILOT or CLIENT_ATC
@@ -130,6 +145,10 @@ class Client:
         self.realname = realname
         self.protocol = protocol_ver
         self.simtype = simtype
+        # FlightLog 会话 id（连接级）。注意：与 FlightTrack.sessionId 语义不同
+        # （后者存 FlightLog 行 id）；重连恢复时 register_client 复用旧 Client 对象，
+        # _after_auth 会把本连接的 session_id 对齐回该对象。
+        self.session_id = session_id or new_session_id()
 
         # Position data
         self.lat = 0.0
@@ -192,6 +211,8 @@ class ClientHandler:
         self.client_type = 0
         self.secure_auth = False
         self.challenge = generate_challenge()
+        # FlightLog 会话 id：每个 TCP 连接（handler）一个，连接期间不变；重连是新 id。
+        self.session_id = new_session_id()
 
         self._buffer = ""
         self._closed = False
@@ -304,6 +325,18 @@ class ClientHandler:
     @property
     def rating(self) -> int:
         return self.client.rating if self.client else 0
+
+    def _ensure_session_id(self) -> str:
+        """返回本连接的 FlightLog 会话 id（首次生成后保持不变）。
+
+        正常路径在 __init__ 已生成；旧测试用 ClientHandler.__new__ 绕过
+        __init__ 时这里惰性补生成，保证写入的 sessionId 稳定且非空。
+        """
+        sid = getattr(self, "session_id", "")
+        if not sid:
+            sid = new_session_id()
+            self.session_id = sid
+        return sid
 
     def _client_in_range(self, to_handler: "ClientHandler") -> bool:
         """广播裁剪(移植自 SimpleFSD BroadcastToClientInRange)。
@@ -734,7 +767,8 @@ class ClientHandler:
         self.callsign = callsign
         self.client_type = client_type
         self.client = Client(cid, callsign, client_type, level,
-                             realname, revision, self._safe_int(simtype))
+                             realname, revision, self._safe_int(simtype),
+                             session_id=self._ensure_session_id())
         self.server.register_client(self)
 
         self.server.stats["auth_success"] += 1
@@ -835,7 +869,8 @@ class ClientHandler:
         self.cid = cid
         self.callsign = callsign
         self.client_type = CLIENT_ATC
-        self.client = Client(cid, callsign, CLIENT_ATC, level, realname, revision, -1)
+        self.client = Client(cid, callsign, CLIENT_ATC, level, realname, revision, -1,
+                             session_id=self._ensure_session_id())
         self.server.register_client(self)
 
         self.server.stats["auth_success"] += 1
@@ -920,7 +955,8 @@ class ClientHandler:
         self.callsign = callsign
         self.client_type = CLIENT_PILOT
         self.client = Client(cid, callsign, CLIENT_PILOT, level,
-                             realname, revision, self._safe_int(simtype))
+                             realname, revision, self._safe_int(simtype),
+                             session_id=self._ensure_session_id())
         self.server.register_client(self)
 
         self.server.stats["auth_success"] += 1
@@ -1629,6 +1665,9 @@ class ClientHandler:
         """认证成功后: 写 FlightLog 上线日志; 管制员则从 FlightPlan 广播已有计划。"""
         if not self.client:
             return
+        session_id = self._ensure_session_id()
+        # 重连恢复时 register_client 复用了旧 Client 对象：把会话 id 对齐到本连接。
+        self.client.session_id = session_id
         # 提取 home base 机场
         m = re.search(r'([A-Z]{4})$', (self.client.realname or '').strip().upper())
         if m:
@@ -1636,12 +1675,15 @@ class ClientHandler:
             # 从 realname 移除末尾的 home
             self.client.realname = re.sub(r'\s+[A-Z]{4}$', '', (self.client.realname or '').strip())
         is_system_bot = self.cid == '0000'   # 安全(2026-10-25 审计 P0-2): CW- 呼号前缀可被普通用户冒用, 仅认 CID
+        role = flightlog_role(self.client_type)
+        seat = db.extract_seat(self.callsign, role) if role == "controller" else ""
         if not is_system_bot:
             try:
                 ip = self.peer[0] if isinstance(self.peer, tuple) and self.peer else ""
                 loop = asyncio.get_running_loop()
                 row_id = await loop.run_in_executor(
-                    None, db.write_online, self.cid, self.callsign, ip)
+                    None, db.write_online, self.cid, self.callsign, ip,
+                    session_id, role, seat)
                 if row_id:
                     self.client.flightlog_id = row_id
             except Exception:
